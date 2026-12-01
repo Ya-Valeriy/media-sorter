@@ -201,21 +201,36 @@ class TestGetCreationDate:
         assert source == "filename"
         assert approx is False
 
-    def test_photo_no_date_falls_back_to_mtime(self, tmp_path):
-        """Фото без EXIF и даты в имени получает mtime как приблизительную дату."""
+    def test_photo_without_any_date_is_undated(self, tmp_path):
+        """
+        Фото без EXIF и без даты в имени остаётся без даты.
+
+        mtime не подставляется: она отражает копирование, а не съёмку.
+        """
         f = create_test_photo(tmp_path, "random.jpg")
         dt, source, approx = get_creation_date(f)
-        assert dt is not None
-        assert source == "mtime"
-        assert approx is True
+        assert dt is None
+        assert source is None
+        assert approx is False
 
-    def test_video_no_date_falls_back_to_mtime(self, tmp_path):
-        """Видео без даты в имени (ffprobe не распознал) получает mtime."""
+    def test_video_without_any_date_is_undated(self, tmp_path):
+        """Видео без даты в имени и без метаданных тоже остаётся без даты."""
         f = create_test_video(tmp_path, "random.mp4")
         dt, source, approx = get_creation_date(f)
-        assert dt is not None
-        assert source == "mtime"
-        assert approx is True
+        assert dt is None
+        assert source is None
+        assert approx is False
+
+    def test_mtime_available_but_not_used(self, tmp_path):
+        """get_mtime_date по-прежнему работает, но в определение даты не встроен."""
+        import os
+
+        from media_sorter.date_extractor import get_mtime_date
+
+        f = create_test_photo(tmp_path, "random.jpg")
+        os.utime(f, (1600000000, 1600000000))
+        assert get_mtime_date(f) is not None
+        assert get_creation_date(f) == (None, None, False)
 
 
 # ======================== MD5 hash uniqueness ========================

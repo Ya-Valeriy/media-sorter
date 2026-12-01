@@ -343,10 +343,15 @@ class TestCliEndToEnd:
         assert (dst / "Trash" / "tiny.jpg").exists()
         assert not (dst / "Мусор").exists()
 
-    def test_file_without_date_falls_back_to_mtime(self, tmp_path):
-        """Файл без EXIF и даты в имени попадает в структуру по mtime (is_approximate)."""
+    def test_file_without_date_goes_to_undefined_folder(self, tmp_path):
+        """
+        Файл без EXIF и даты в имени уходит в «Дата_не_определена».
+
+        mtime намеренно не используется: при копировании архива она
+        превратилась бы в дату копирования и файл молча уехал бы в
+        неправильный год.
+        """
         import csv
-        from datetime import datetime
 
         from media_sorter.main import main
 
@@ -356,15 +361,30 @@ class TestCliEndToEnd:
         dst = tmp_path / "dst"
         rc = main(self._argv(src, dst, tmp_path, "--yes", "--no-junk", "--no-rename"))
         assert rc == 0
-        # файл отсортирован по текущему году/месяцу (mtime)
-        now = datetime.now()
-        expected_dir = dst / f"{now.year}_media" / f"{now.month:02d}.{now.year}_media" / f"{now.month:02d}.{now.year}_photo"
-        assert (expected_dir / "random_photo.jpg").exists()
-        # в отчёте источник даты — mtime с пометкой приблизительности
+
+        assert (dst / "Дата_не_определена" / "random_photo.jpg").exists()
+        # Никакой структуры по годам не создано
+        assert not list(dst.glob("*_media")), "файл без даты не должен попасть в годовые папки"
+
         with open(tmp_path / "report.csv", encoding="utf-8-sig") as fh:
             row = next(iter(csv.DictReader(fh)))
-        assert row["date_source"] == "mtime"
-        assert row["is_approximate"] == "True"
+        assert row["date_source"] == ""
+        assert row["date_value"] == ""
+        assert row["is_approximate"] in ("False", "")
+
+    def test_file_with_date_still_sorted_into_structure(self, tmp_path):
+        """Файл с датой в имени по-прежнему раскладывается по годам/месяцам."""
+        from media_sorter.main import main
+
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "IMG_20240513_142035.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 100)
+        dst = tmp_path / "dst"
+        rc = main(self._argv(src, dst, tmp_path, "--yes", "--no-junk", "--no-rename"))
+        assert rc == 0
+
+        assert (dst / "2024_media" / "05.2024_media" / "05.2024_photo" / "IMG_20240513_142035.jpg").exists()
+        assert not (dst / "Дата_не_определена").exists()
 
     def test_idempotent_rerun(self, tmp_path):
         """Повторный прогон не перезаписывает и не дублирует результат."""

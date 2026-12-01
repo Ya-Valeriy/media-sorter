@@ -296,16 +296,15 @@ class TestGetCreationDateVideoHybrid:
 
         assert (dt, source) == (datetime(2021, 2, 3, 4, 5, 6), 'video_metadata')
 
-    def test_falls_back_to_mtime_without_any_date(self, tmp_path, monkeypatch):
+    def test_no_date_anywhere_leaves_file_undated(self, tmp_path, monkeypatch):
+        """Без имени и метаданных даты нет — файл уйдёт в «Дата_не_определена»."""
         from media_sorter import date_extractor
 
         video = tmp_path / 'clip.mp4'
         video.write_bytes(b'\x00' * 32)
         monkeypatch.setattr(date_extractor, 'extract_date_from_video', lambda p: None)
-        dt, source, approx = date_extractor.get_creation_date(video)
 
-        assert dt is not None
-        assert (source, approx) == ('mtime', True)
+        assert date_extractor.get_creation_date(video) == (None, None, False)
 
 
 # ======================== is_scanned_negative ========================

@@ -5,8 +5,11 @@
 1. EXIF-данные фото (DateTimeOriginal -> CreateDate -> ModifyDate).
 2. Метаданные видео (ffprobe: creation_time контейнера -> потока -> date).
 3. Имя файла (известные шаблоны камер, скриншотов, мессенджеров).
-4. Дата изменения файла (mtime) — помечается как приблизительная.
-5. Восстановление по геолокации (GPS) — выполняется в основном цикле main.py.
+
+Дата изменения файла (mtime) намеренно не используется: она отражает
+копирование или распаковку архива, а не съёмку. Файл, у которого нет
+даты ни в метаданных, ни в имени, остаётся без даты и уходит в папку
+«Дата_не_определена».
 """
 
 from __future__ import annotations
@@ -617,18 +620,38 @@ def _choose_video_date(
     return filename_date, 'filename'
 
 
+def get_mtime_date(path: Path) -> Optional[datetime]:
+    """
+    Возвращает дату изменения файла (mtime) или None, если она недоступна.
+
+    Сама по себе mtime не является датой съёмки: при копировании или
+    распаковке архива она становится датой копирования. Поэтому
+    get_creation_date её не использует — функция остаётся доступной
+    для явных сценариев (диагностика, будущие флаги CLI).
+    """
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError as exc:
+        logger.warning('Не удалось получить mtime для %s: %s', path, exc)
+        return None
+
+
 def get_creation_date(path: Path) -> Tuple[Optional[datetime], str, bool]:
     """
     Определяет дату создания медиафайла.
 
-    Приоритет для фото: EXIF -> имя файла -> mtime.
+    Приоритет для фото: EXIF -> имя файла.
     Для видео имя файла и метаданные контейнера сравниваются по правилу
     _choose_video_date (расхождение в пределах суток — часовой пояс,
-    больше — мусорные метаданные), затем mtime.
+    больше — мусорные метаданные).
+
+    mtime намеренно НЕ используется: файл без даты в метаданных и в имени
+    остаётся без даты и попадает в папку «Дата_не_определена».
 
     Возвращает кортеж (дата, источник, is_approximate):
-    - источник: 'exif' | 'video_metadata' | 'filename' | 'mtime' | None
-    - is_approximate: True для mtime (дата приблизительная)
+    - источник: 'exif' | 'video_metadata' | 'filename' | None
+    - is_approximate: зарезервировано под приблизительные источники даты
+      (сейчас таких нет, всегда False)
     """
     ext = path.suffix.lower()
     is_video = ext in VIDEO_EXTENSIONS
@@ -648,10 +671,5 @@ def get_creation_date(path: Path) -> Tuple[Optional[datetime], str, bool]:
         if dt:
             return dt, 'filename', False
 
-    # Крайний случай — дата изменения файла (mtime)
-    try:
-        mtime = datetime.fromtimestamp(path.stat().st_mtime)
-        return mtime, 'mtime', True
-    except OSError as exc:
-        logger.warning('Не удалось получить mtime для %s: %s', path, exc)
-        return None, None, False
+    logger.debug('Дата не определена ни по метаданным, ни по имени: %s', path)
+    return None, None, False
