@@ -565,12 +565,66 @@ def is_scanned_negative(path: Path) -> bool:
 # --- Главная функция определения даты ---
 
 
+# Максимальное расхождение между метаданными и датой из имени файла, при
+# котором расхождение считается часовым поясом, а не мусорным creation_time.
+# Сутки с запасом покрывают реальные смещения (-12..+14) и не пропускают
+# явно чужую дату (например, дату перекодировки на годы вперёд).
+VIDEO_DATE_TOLERANCE: timedelta = timedelta(hours=24)
+
+
+def _choose_video_date(
+    filename_date: Optional[datetime],
+    metadata_date: Optional[datetime],
+) -> Tuple[Optional[datetime], Optional[str]]:
+    """
+    Выбирает дату видео из двух источников: имени файла и метаданных.
+
+    Правило (гибридное):
+    - метаданных нет       -> дата из имени;
+    - имени нет            -> дата из метаданных;
+    - обе есть и расхождение не больше VIDEO_DATE_TOLERANCE
+                           -> метаданные (разница — смещение часового пояса);
+    - обе есть и расхождение больше
+                           -> имя файла (creation_time считаем мусорным:
+                              так бывает после перекодировки/монтажа).
+
+    Разница считается по абсолютной величине, поэтому порядок источников
+    не важен.
+
+    Возвращает (дата, источник), где источник — 'filename' |
+    'video_metadata' | None.
+    """
+    if metadata_date is None:
+        return (filename_date, 'filename') if filename_date else (None, None)
+    if filename_date is None:
+        return metadata_date, 'video_metadata'
+
+    delta = abs(metadata_date - filename_date)
+    if delta <= VIDEO_DATE_TOLERANCE:
+        if delta:
+            logger.debug(
+                'Видео: метаданные (%s) и имя (%s) расходятся на %s — '
+                'считаю это часовым поясом, использую метаданные',
+                metadata_date, filename_date, delta,
+            )
+        return metadata_date, 'video_metadata'
+
+    logger.debug(
+        'Видео: метаданные (%s) и имя (%s) расходятся на %s — '
+        'это больше %s, доверяю имени файла',
+        metadata_date, filename_date, delta, VIDEO_DATE_TOLERANCE,
+    )
+    return filename_date, 'filename'
+
+
 def get_creation_date(path: Path) -> Tuple[Optional[datetime], str, bool]:
     """
     Определяет дату создания медиафайла.
 
     Приоритет для фото: EXIF -> имя файла -> mtime.
-    Приоритет для видео: имя файла -> метаданные контейнера -> метаданные потока -> mtime.
+    Для видео имя файла и метаданные контейнера сравниваются по правилу
+    _choose_video_date (расхождение в пределах суток — часовой пояс,
+    больше — мусорные метаданные), затем mtime.
 
     Возвращает кортеж (дата, источник, is_approximate):
     - источник: 'exif' | 'video_metadata' | 'filename' | 'mtime' | None
@@ -580,12 +634,12 @@ def get_creation_date(path: Path) -> Tuple[Optional[datetime], str, bool]:
     is_video = ext in VIDEO_EXTENSIONS
 
     if is_video:
-        dt = extract_date_from_filename(path)
+        dt, source = _choose_video_date(
+            extract_date_from_filename(path),
+            extract_date_from_video(path),
+        )
         if dt:
-            return dt, 'filename', False
-        dt = extract_date_from_video(path)
-        if dt:
-            return dt, 'video_metadata', False
+            return dt, source, False
     else:
         dt, offset = extract_date_from_exif(path)
         if dt:

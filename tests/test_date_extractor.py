@@ -6,7 +6,7 @@ Unit-тесты для media_sorter/date_extractor.py:
 - _extract_raw_scanner_info / is_scanned_negative (чтение EXIF сканера)
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -162,6 +162,150 @@ class TestExtractDateFromFilename:
     def test_mp4_extension(self):
         dt = extract_date_from_filename(Path("VID_20240513_142035.mp4"))
         assert dt == datetime(2024, 5, 13, 14, 20, 35)
+
+
+# ======================== _choose_video_date ========================
+#
+# Гибридное правило для видео: если метаданные и дата из имени расходятся
+# в пределах суток, считаем это смещением часового пояса и берём метаданные;
+# если сильнее — считаем creation_time мусорным и берём имя файла.
+
+
+class TestChooseVideoDate:
+    """Выбор даты видео между метаданными и именем файла."""
+
+    NAME_DT = datetime(2024, 5, 13, 14, 20, 35)
+
+    def test_only_filename(self):
+        from media_sorter.date_extractor import _choose_video_date
+
+        assert _choose_video_date(self.NAME_DT, None) == (self.NAME_DT, 'filename')
+
+    def test_only_metadata(self):
+        from media_sorter.date_extractor import _choose_video_date
+
+        dt = datetime(2024, 5, 13, 14, 20, 35)
+        assert _choose_video_date(None, dt) == (dt, 'video_metadata')
+
+    def test_neither(self):
+        from media_sorter.date_extractor import _choose_video_date
+
+        assert _choose_video_date(None, None) == (None, None)
+
+    def test_identical_prefers_metadata(self):
+        from media_sorter.date_extractor import _choose_video_date
+
+        assert _choose_video_date(self.NAME_DT, self.NAME_DT) == (
+            self.NAME_DT, 'video_metadata'
+        )
+
+    @pytest.mark.parametrize(
+        'hours',
+        [1, 3, 6, 12, 14, 23, -1, -3, -6, -12, -14, -23],
+    )
+    def test_timezone_shift_trusts_metadata(self, hours):
+        """Смещение в пределах суток — это часовой пояс, верим метаданным."""
+        from media_sorter.date_extractor import _choose_video_date
+
+        metadata = self.NAME_DT + timedelta(hours=hours)
+        result, source = _choose_video_date(self.NAME_DT, metadata)
+
+        assert source == 'video_metadata'
+        assert result == metadata
+
+    def test_exactly_24_hours_is_within_tolerance(self):
+        """Граница включительная: ровно сутки ещё считаются поясом."""
+        from media_sorter.date_extractor import (
+            VIDEO_DATE_TOLERANCE,
+            _choose_video_date,
+        )
+
+        metadata = self.NAME_DT + VIDEO_DATE_TOLERANCE
+        assert _choose_video_date(self.NAME_DT, metadata)[1] == 'video_metadata'
+
+    def test_just_over_24_hours_trusts_filename(self):
+        from media_sorter.date_extractor import (
+            VIDEO_DATE_TOLERANCE,
+            _choose_video_date,
+        )
+
+        metadata = self.NAME_DT + VIDEO_DATE_TOLERANCE + timedelta(minutes=1)
+        assert _choose_video_date(self.NAME_DT, metadata) == (self.NAME_DT, 'filename')
+
+    @pytest.mark.parametrize('days', [2, 30, 365, -2, -30, -365])
+    def test_stale_metadata_trusts_filename(self, days):
+        """Перекодировка/монтаж: дата в метаданных сильно отличается — верим имени."""
+        from media_sorter.date_extractor import _choose_video_date
+
+        metadata = self.NAME_DT + timedelta(days=days)
+        assert _choose_video_date(self.NAME_DT, metadata) == (self.NAME_DT, 'filename')
+
+    def test_whole_year_shift_uses_filename(self):
+        """Частый случай: creation_time = дата конвертации в следующем году."""
+        from media_sorter.date_extractor import _choose_video_date
+
+        filename_date = datetime(2023, 12, 31, 23, 0, 0)
+        metadata = datetime(2024, 12, 31, 23, 0, 0)
+        assert _choose_video_date(filename_date, metadata) == (filename_date, 'filename')
+
+
+class TestGetCreationDateVideoHybrid:
+    """Правило применяется в get_creation_date для видео (через подмену ffprobe)."""
+
+    def test_metadata_near_filename_wins(self, tmp_path, monkeypatch):
+        from media_sorter import date_extractor
+
+        video = tmp_path / 'VID_20240513_142035.mp4'
+        video.write_bytes(b'\x00\x00\x00\x1cftyp' + b'\x00' * 32)
+        # Метаданные отличаются на 3 часа — часовой пояс
+        monkeypatch.setattr(
+            date_extractor,
+            'extract_date_from_video',
+            lambda p: datetime(2024, 5, 13, 11, 20, 35),
+        )
+        dt, source, approx = date_extractor.get_creation_date(video)
+
+        assert (dt, source, approx) == (datetime(2024, 5, 13, 11, 20, 35), 'video_metadata', False)
+
+    def test_metadata_far_from_filename_loses(self, tmp_path, monkeypatch):
+        from media_sorter import date_extractor
+
+        video = tmp_path / 'VID_20240513_142035.mp4'
+        video.write_bytes(b'\x00\x00\x00\x1cftyp' + b'\x00' * 32)
+        # Метаданные врут на год — берём имя файла
+        monkeypatch.setattr(
+            date_extractor,
+            'extract_date_from_video',
+            lambda p: datetime(2025, 8, 1, 10, 0, 0),
+        )
+        dt, source, approx = date_extractor.get_creation_date(video)
+
+        assert (dt, source, approx) == (datetime(2024, 5, 13, 14, 20, 35), 'filename', False)
+
+    def test_metadata_only_when_no_date_in_name(self, tmp_path, monkeypatch):
+        from media_sorter import date_extractor
+
+        video = tmp_path / 'clip.mp4'
+        video.write_bytes(b'\x00\x00\x00\x1cftyp' + b'\x00' * 32)
+        monkeypatch.setattr(
+            date_extractor,
+            'extract_date_from_video',
+            lambda p: datetime(2021, 2, 3, 4, 5, 6),
+        )
+        dt, source, approx = date_extractor.get_creation_date(video)
+
+        assert (dt, source) == (datetime(2021, 2, 3, 4, 5, 6), 'video_metadata')
+
+    def test_falls_back_to_mtime_without_any_date(self, tmp_path, monkeypatch):
+        from media_sorter import date_extractor
+
+        video = tmp_path / 'clip.mp4'
+        video.write_bytes(b'\x00' * 32)
+        monkeypatch.setattr(date_extractor, 'extract_date_from_video', lambda p: None)
+        dt, source, approx = date_extractor.get_creation_date(video)
+
+        assert dt is not None
+        assert (source, approx) == ('mtime', True)
 
 
 # ======================== is_scanned_negative ========================
