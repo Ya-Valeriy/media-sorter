@@ -412,21 +412,50 @@ class LauncherApp:
 
     def _start_sorting(self) -> None:
         """Проверяет ввод и запускает sort_media.py в фоновом потоке."""
-        source = Path(self.source_var.get().strip())
-        dest_root = Path(self.dest_var.get().strip())
-        # Результаты сортировки помещаются в подпапку MS_helper внутри папки назначения
-        dest = dest_root / 'MS_helper'
+        # Пути берём из полей как строки: Path('') == Path('.') превратил бы
+        # пустой ввод в текущую директорию, поэтому проверяем до приведения.
+        source_raw = self.source_var.get().strip()
+        dest_raw = self.dest_var.get().strip()
 
         # Валидация
-        if not source.exists() or not source.is_dir():
+        if not source_raw:
+            messagebox.showerror('Ошибка', 'Укажите папку с медиафайлами.')
+            return
+        source = Path(source_raw)
+        if not source.is_dir():
             messagebox.showerror('Ошибка', f'Папка-источник не существует:\n{source}')
             return
-        if not any(source.iterdir()):
-            messagebox.showerror('Ошибка', f'Папка-источник пуста:\n{source}')
+        try:
+            if not any(source.iterdir()):
+                messagebox.showerror('Ошибка', f'Папка-источник пуста:\n{source}')
+                return
+        except OSError as exc:
+            messagebox.showerror('Ошибка', f'Нет доступа к папке-источнику:\n{source}\n{exc}')
             return
-        if not str(dest_root):
+
+        if not dest_raw:
             messagebox.showerror('Ошибка', 'Укажите папку назначения.')
             return
+        dest_root = Path(dest_raw)
+        # '.' и '..' ведут в текущую/родительскую директорию — результат
+        # окажется непредсказуемо, поэтому такие значения не принимаем.
+        if dest_root.resolve() == Path.cwd().resolve():
+            messagebox.showerror(
+                'Ошибка',
+                f'Укажите конкретную папку назначения, а не «{dest_raw}»:\n'
+                f'результат не должен попадать в текущую директорию.',
+            )
+            return
+        if source.resolve() == dest_root.resolve():
+            messagebox.showerror(
+                'Ошибка',
+                'Папка назначения совпадает с папкой источника.\n'
+                'Выберите другую папку, чтобы результат не смешался с оригиналом.',
+            )
+            return
+
+        # Результаты сортировки помещаются в подпапку MS_helper внутри папки назначения
+        dest = dest_root / 'MS_helper'
 
         # Создаём папку MS_helper в папке назначения
         try:
