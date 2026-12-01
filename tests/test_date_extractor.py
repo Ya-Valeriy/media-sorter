@@ -3,10 +3,13 @@ Unit-тесты для media_sorter/date_extractor.py:
 - extract_date_from_filename (все шаблоны)
 - _validate_date
 - SUPPORTED_EXTENSIONS / IMAGE_EXTENSIONS / VIDEO_EXTENSIONS
+- _extract_raw_scanner_info / is_scanned_negative (чтение EXIF сканера)
 """
 
 from datetime import datetime
 from pathlib import Path
+
+import pytest
 
 from media_sorter.date_extractor import (
     FILENAME_DATE_PATTERNS,
@@ -159,3 +162,148 @@ class TestExtractDateFromFilename:
     def test_mp4_extension(self):
         dt = extract_date_from_filename(Path("VID_20240513_142035.mp4"))
         assert dt == datetime(2024, 5, 13, 14, 20, 35)
+
+
+# ======================== is_scanned_negative ========================
+#
+# Регрессия: в _extract_raw_scanner_info использовался ExifTags, который
+# импортировался только локально внутри другой функции. Итого любое
+# обращение падало с NameError, исключение глушилось в except Exception,
+# и функция всегда возвращала False — папка «Негативы» никогда не
+# заполнялась. Тесты фиксируют, что чтение EXIF реально работает.
+
+pytest.importorskip("PIL", reason="Pillow нужен для записи тестовых EXIF")
+
+
+def _write_raw_like(path: Path, **tags: str) -> Path:
+    """
+    Создаёт файл с RAW-расширением, несущий заданные EXIF-теги.
+
+    Pillow не умеет писать RAW напрямую, поэтому пишем PNG с EXIF
+    (теги сохраняются) и переименовываем в нужное расширение.
+    """
+    from PIL import Image, ExifTags
+
+    if not tags:
+        path.write_bytes(b"\x00" * 64)
+        return path
+
+    tag_ids = {name: tid for tid, name in ExifTags.TAGS.items()}
+    img = Image.new("RGB", (8, 8))
+    exif = img.getexif()
+    for name, value in tags.items():
+        exif[tag_ids[name]] = value
+    tmp = path.with_name(path.stem + "_tmp.png")
+    img.save(tmp, exif=exif)
+    tmp.replace(path)
+    return path
+
+
+class TestExtractRawScannerInfo:
+    """Чтение тегов камеры/сканера из EXIF (регрессия на NameError)."""
+
+    def test_returns_model_tag(self, tmp_path):
+        from media_sorter.date_extractor import _extract_raw_scanner_info
+
+        path = _write_raw_like(tmp_path / "scan.nef", Model="Nikon COOLSCAN 5000")
+        info = _extract_raw_scanner_info(path)
+        assert info is not None, "EXIF прочитан не был (NameError проглочен?)"
+        model, _maker = info
+        assert "COOLSCAN" in model
+
+    def test_returns_make_and_software_as_notes(self, tmp_path):
+        from media_sorter.date_extractor import _extract_raw_scanner_info
+
+        path = _write_raw_like(
+            tmp_path / "scan.cr2",
+            Model="NIKON D850",
+            Make="NIKON CORPORATION",
+            Software="Nikon Scan 4.0.3",
+        )
+        model, maker = _extract_raw_scanner_info(path)
+        assert model == "NIKON D850"
+        # Модель камеры не должна попасть в "notes", а Make и Software — должны.
+        assert "NIKON CORPORATION" in maker
+        assert "Nikon Scan" in maker
+
+    def test_missing_tags_give_empty_strings(self, tmp_path):
+        from media_sorter.date_extractor import _extract_raw_scanner_info
+
+        path = _write_raw_like(tmp_path / "x.arw", Model="PENTAX K-1")
+        model, maker = _extract_raw_scanner_info(path)
+        assert model == "PENTAX K-1"
+        assert maker == ""
+
+    def test_file_without_exif(self, tmp_path):
+        from media_sorter.date_extractor import _extract_raw_scanner_info
+
+        path = _write_raw_like(tmp_path / "empty.dng")
+        assert _extract_raw_scanner_info(path) is None
+
+    def test_broken_file_does_not_raise(self, tmp_path):
+        from media_sorter.date_extractor import _extract_raw_scanner_info
+
+        path = tmp_path / "broken.nef"
+        path.write_bytes(b"not an image at all")
+        assert _extract_raw_scanner_info(path) is None
+
+
+class TestIsScannedNegative:
+    """Классификация RAW как сканированного негатива."""
+
+    @pytest.mark.parametrize(
+        "filename, tags",
+        [
+            ("coolscan.nef", {"Model": "Nikon SUPER COOLSCAN 5000 ED"}),
+            ("nikonscan.cr2", {"Model": "NIKON D850", "Software": "Nikon Scan 4.0.3"}),
+            ("v600.dng", {"Make": "Epson Perfection V600"}),
+            ("plustek.cr2", {"Make": "Plustek OpticFilm 8200i"}),
+            ("flatbed.nef", {"Model": "Flatbed Scan Film"}),
+        ],
+    )
+    def test_scanner_files_detected(self, tmp_path, filename, tags):
+        from media_sorter.date_extractor import is_scanned_negative
+
+        path = _write_raw_like(tmp_path / filename, **tags)
+        assert is_scanned_negative(path) is True
+
+    @pytest.mark.parametrize(
+        "filename, tags",
+        [
+            # Производители камер выпускают и другую технику — одного
+            # названия бренда недостаточно для вердикта «негатив».
+            ("canon.nef", {"Model": "Canon EOS 5D Mark IV", "Make": "Canon"}),
+            ("nikon.arw", {"Model": "NIKON Z6", "Make": "NIKON CORPORATION"}),
+            ("pentax.dng", {"Model": "PENTAX K-1", "Make": "RICOH IMAGING"}),
+            ("hasselblad.nef", {"Model": "Hasselblad X2D", "Make": "Hasselblad"}),
+            ("fuji.cr3", {"Model": "X-T5", "Make": "FUJIFILM"}),
+            ("sony.arw", {"Model": "ILCE-7M3", "Make": "SONY"}),
+        ],
+    )
+    def test_regular_camera_not_negative(self, tmp_path, filename, tags):
+        from media_sorter.date_extractor import is_scanned_negative
+
+        path = _write_raw_like(tmp_path / filename, **tags)
+        assert is_scanned_negative(path) is False
+
+    def test_no_exif_is_not_negative(self, tmp_path):
+        from media_sorter.date_extractor import is_scanned_negative
+
+        assert is_scanned_negative(_write_raw_like(tmp_path / "plain.arw")) is False
+
+    def test_non_raw_extension_short_circuits(self, tmp_path):
+        from media_sorter.date_extractor import is_scanned_negative
+
+        path = tmp_path / "photo.jpg"
+        path.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 64)
+        assert is_scanned_negative(path) is False
+
+    def test_scanner_brands_exclude_camera_makers(self):
+        """
+        Защита от повторения бага: производители камер не должны
+        попадать в список «сканерных» брендов.
+        """
+        from media_sorter.date_extractor import SCANNER_BRANDS
+
+        for camera_maker in ("canon", "nikon", "pentax", "fujifilm", "hasselblad", "sony"):
+            assert camera_maker not in SCANNER_BRANDS

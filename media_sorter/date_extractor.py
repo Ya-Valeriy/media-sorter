@@ -477,25 +477,46 @@ def extract_video_duration(path: Path) -> Optional[float]:
 
 # --- Сканированные негативы (RAW от сканеров) ---
 
+# ВАЖНО: здесь не должно быть названий производителей фототехники
+# (Canon, Nikon, Pentax, Fujifilm, Hasselblad, Mamiya...). Почти все они
+# выпускают обычные камеры, поэтому подстрока 'canon'/'nikon' превратила бы
+# любой снимок с этой камеры в «негатив». Оставляем только тех, кто делает
+# исключительно сканеры.
 SCANNER_BRANDS: frozenset[str] = frozenset({
-    'nikon', 'canon', 'epson', 'fujifilm', 'hasselblad',
-    'mamiya', 'phase one', 'pentax', 'plustek', 'microtek',
-    'agfa', 'contax', 'lea', 'hadland', 'duan',
+    'plustek', 'microtek', 'reflecta', 'pacific image',
+    'silverfast', 'vuepoint', 'imagelab',
 })
 
+# Признаки сканирования в модели/ПО. Подстроки вида 'scan'/'film' годятся
+# ('Nikon Scan', 'Coolscan', 'Film'), а слишком общие слова — нет: 'negative'
+# встречается в названиях полей, а 'reflection' — почти везде.
+# Проверка — простая подстрока (не regex), поэтому здесь только литералы.
 SCANNER_MODEL_PATTERNS: frozenset[str] = frozenset({
-    'scan', 'film', 'negative', 'contact sheet',
-    'coolscan', 'super coolscan', 'plugscan',
-    'autoscan', 'transmission', 'reflection',
+    'scan', 'filmscan', 'contact sheet', 'plugin', 'silverfast',
+    # Планшетные модели Epson: Epson выпускает и камеры (R-D1, её тег Make
+    # тоже 'Epson'), поэтому одного слова 'epson' недостаточно.
+    'perfection', 'gt-x',
 })
 
 
 def _extract_raw_scanner_info(path: Path) -> Optional[Tuple[str, str]]:
-    """Возвращает (camera_model, maker_notes) из RAW-файла или None."""
+    """
+    Возвращает (camera_model, maker_notes) из RAW-файла или None.
+
+    Имена тегов — как в Pillow (ExifTags.TAGS): 'Model', 'Make', 'Software'.
+    Не путать с именами из exifread (там те же поля называются
+    'Image Model' / 'Image Make'), поэтому здесь используется только Pillow.
+
+    Оба элемента — строки (пустые, если тег отсутствует или его не
+    удалось прочитать). Любая ошибка чтения логируется на уровне debug
+    и не прерывает обработку файла.
+    """
     try:
-        from PIL import Image
+        from PIL import ExifTags, Image
     except ImportError:
+        logger.debug('Pillow не установлен: определение сканированных негативов недоступно')
         return None
+
     try:
         with Image.open(path) as img:
             exif = img.getexif()
@@ -505,30 +526,25 @@ def _extract_raw_scanner_info(path: Path) -> Optional[Tuple[str, str]]:
                 ExifTags.TAGS.get(tag_id, tag_id): value
                 for tag_id, value in exif.items()
             }
-            model = str(tags.get('Camera Model Name') or tags.get('DateTimeOriginal') or '')
-            maker = ''
-            try:
-                maker_ifd = exif.get_ifd(0x927C)
-                if maker_ifd:
-                    maker = {
-                        ExifTags.MAKERNOTE_TAGS.get(t, t): v
-                        for t, v in maker_ifd.items()
-                    }
-                    maker = str(maker)
-            except (AttributeError, OSError, ValueError):
-                pass
-            return model, maker
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 — битый EXIF не должен ломать прогон
+        logger.debug('Не удалось прочитать EXIF сканера из %s: %s', path, exc)
         return None
+
+    model = str(tags.get('Model') or '')
+    maker = ' '.join(
+        str(tags[name]) for name in ('Make', 'Software') if tags.get(name)
+    )
+    return model, maker
 
 
 def is_scanned_negative(path: Path) -> bool:
     """
     Определяет, является ли RAW-файл сканированным негативом.
 
-    Проверяет EXIF-метаданные: если камера/сканер содержит названия
-    известных сканеров (Nikon Scan, Canon Flatbed, Epson Film и т.д.),
-    файл считается сканированным негативом.
+    Проверяет EXIF-метаданные (Model/Make/Software) на признаки сканирования:
+    'Coolscan', 'Nikon Scan', 'Perfection V600', 'Plustek', 'SilverFast' и т.п.
+    Названия производителей камер (Canon, Nikon, Pentax...) признаком НЕ
+    считаются — по ним определяется только сканер или следы его ПО.
     """
     if path.suffix.lower() not in RAW_EXTENSIONS:
         return False
